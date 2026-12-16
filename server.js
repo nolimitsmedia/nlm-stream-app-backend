@@ -12,6 +12,20 @@ require("dotenv").config({ override: true });
 const fs = require("fs");
 const path = require("path");
 
+// QA fix (2026-12): process-level safety net. This process supervises every
+// ABR transcoder and restream worker on the node; Node 22 terminates on any
+// unhandled promise rejection by default, and PM2's tree-kill then takes all
+// of those ffmpeg children with it — one stray rejection in a fire-and-forget
+// path would interrupt every live stream at once. Log and keep serving.
+// Synchronous uncaught exceptions keep Node's default (log + exit) because
+// process state can be genuinely corrupt after one.
+process.on("unhandledRejection", (reason) => {
+  console.error(
+    "[PROCESS] Unhandled promise rejection (kept running):",
+    reason && reason.stack ? reason.stack : reason,
+  );
+});
+
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const whmcs = require("./whmcs_client");
@@ -339,6 +353,32 @@ function ingestGatewayDeny(res, status, reason) {
   });
 }
 
+const SRS_WEBHOOK_LEGACY_ALLOW_ANY_SOURCE =
+  String(process.env.SRS_WEBHOOK_LEGACY_ALLOW_ANY_SOURCE || "false")
+    .trim()
+    .toLowerCase() === "true";
+
+function isPrivateOrLoopbackAddress(address) {
+  let ip = String(address || "").trim().toLowerCase();
+  if (ip.startsWith("::ffff:")) ip = ip.slice(7);
+  if (ip === "::1" || ip === "localhost") return true;
+  if (/^(fc|fd)[0-9a-f]{2}:/.test(ip)) return true; // IPv6 ULA (docker v6)
+  const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if (a === 127 || a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function isTrustedLegacySrsWebhookSource(req) {
+  if (SRS_WEBHOOK_LEGACY_ALLOW_ANY_SOURCE) return true;
+  // Anything relayed by nginx carries these headers; SRS never sets them.
+  if (req.get("x-forwarded-for") || req.get("x-real-ip")) return false;
+  return isPrivateOrLoopbackAddress(req.socket?.remoteAddress);
+}
+
 function authenticateSrsWebhook(req) {
   const rawNodeId =
     req.get("x-nlm-media-node-id") ||
@@ -358,6 +398,16 @@ function authenticateSrsWebhook(req) {
 
   const identitySupplied = rawNodeId !== "" || receivedToken !== "";
   if (!identitySupplied && !SRS_WEBHOOK_AUTH_REQUIRED) {
+    // QA fix (2026-12): legacy (token-less) hooks used to be accepted from
+    // ANYONE, including through the public nginx vhost. A single
+    // unauthenticated POST to /api/srs/on_unpublish with a known stream key
+    // could end a live broadcast and stop all of its restream targets. The
+    // co-located SRS container calls host.docker.internal:5000 directly, so
+    // legacy hooks are now only accepted from loopback/private addresses
+    // that did NOT arrive through the reverse proxy.
+    if (!isTrustedLegacySrsWebhookSource(req)) {
+      return { ok: false, status: 403, reason: "legacy_hook_untrusted_source" };
+    }
     return { ok: true, legacy: true, nodeId: null };
   }
 
@@ -932,9 +982,24 @@ const signupLimiter = rateLimit({
   legacyHeaders: false,
 });
 
+// QA fix (2026-12): these limits are per public IP, and a whole venue
+// (church, school, office, hotel) usually shares ONE public IP. Each viewer
+// makes ~6 status polls + ~4 heartbeats per minute on the shared
+// statusPollLimiter, so the old 120/min cap started returning 429 to the
+// 13th viewer on the same Wi-Fi. Defaults now allow ~60 viewers per IP and
+// are tunable without a code change.
+const PUBLIC_VIEWER_SESSION_LIMIT_PER_MIN = Math.max(
+  30,
+  Number(process.env.PUBLIC_VIEWER_SESSION_LIMIT_PER_MIN || 300),
+);
+const PUBLIC_STATUS_POLL_LIMIT_PER_MIN = Math.max(
+  120,
+  Number(process.env.PUBLIC_STATUS_POLL_LIMIT_PER_MIN || 600),
+);
+
 const publicEngagementLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  max: 30,
+  max: PUBLIC_VIEWER_SESSION_LIMIT_PER_MIN,
   message: {
     ok: false,
     message: "Too many requests. Please slow down.",
@@ -949,7 +1014,7 @@ const publicEngagementLimiter = rateLimit({
 // office/NAT IP don't get falsely throttled just for watching.
 const statusPollLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
-  max: 120,
+  max: PUBLIC_STATUS_POLL_LIMIT_PER_MIN,
   message: {
     ok: false,
     message: "Too many requests. Please slow down.",
@@ -10303,6 +10368,13 @@ async function resetStaleLiveFlags(currentStreamKey = "") {
     return 0;
   }
 
+  // Channels inside an encoder-reconnect / HA grace window are deliberately
+  // still is_live while SRS shows no publisher; never clear those here.
+  const protectedKeys = [
+    ...activePublishers,
+    ...streamTargetHandoffStops.keys(),
+  ].map(String);
+
   const result = await pool.query(
     `UPDATE channels SET is_live = FALSE, live_started_at = NULL
       WHERE is_live = TRUE
@@ -10311,7 +10383,7 @@ async function resetStaleLiveFlags(currentStreamKey = "") {
         AND NOT (stream_key = ANY($2::text[]))
         AND (media_node_id IS NULL OR media_node_id = $3)
       RETURNING id`,
-    [String(currentStreamKey || ""), activePublishers, MEDIA_NODE_ID || null],
+    [String(currentStreamKey || ""), protectedKeys, MEDIA_NODE_ID || null],
   );
   if (result.rowCount) {
     console.log(
@@ -13244,7 +13316,7 @@ function appendBunnyToken(urlPath, existingQs = "") {
 // manifest-serving route that rewrites segment URIs must also call this
 // on each line, or playback breaks the moment SRS emits an encrypted
 // stream — segments would load but never decrypt.
-function rewriteHlsKeyLine(line) {
+function rewriteHlsKeyLine(line, sessionToken = null) {
   const trimmed = line.trim();
   if (!trimmed.startsWith("#EXT-X-KEY")) return line;
 
@@ -13263,7 +13335,16 @@ function rewriteHlsKeyLine(line) {
   const app = pathParts.length >= 2 ? pathParts[pathParts.length - 2] : "live";
 
   const keyPath = `/api/hls/key/${encodeURIComponent(app)}/${encodeURIComponent(keyFilename)}`;
-  const signedKeyUrl = `${keyPath}${appendBunnyToken(keyPath)}`;
+  // QA fix (2026-12): key files are edge-cached for SEGMENT_EDGE_CACHE_SECONDS
+  // (DVR window + 5 min) and SRS reuses "<stream>-<seq>.key" names when the
+  // HLS sequence restarts on a new publish. Without a per-broadcast tag the
+  // CDN can hand a NEW broadcast the OLD broadcast's AES key, so every
+  // segment fails to decrypt. Tag keys exactly like segments (_s=...).
+  const sessionQs =
+    sessionToken !== null && sessionToken !== undefined
+      ? `?_s=${encodeURIComponent(String(sessionToken))}`
+      : "";
+  const signedKeyUrl = `${keyPath}${appendBunnyToken(keyPath, sessionQs)}`;
 
   return line.replace(rawUri, signedKeyUrl);
 }
@@ -13754,7 +13835,7 @@ app.get("/api/hls/:streamKey.m3u8", async (req, res) => {
         const t = line.trim();
 
         if (t.startsWith("#EXT-X-KEY")) {
-          return rewriteHlsKeyLine(line);
+          return rewriteHlsKeyLine(line, resolvedLiveStartedAtMs || 0);
         }
 
         if (!t || t.startsWith("#")) {
@@ -13958,6 +14039,22 @@ const STREAM_TARGET_HANDOFF_STABILITY_MS = Math.max(
   5000,
   Number(process.env.STREAM_TARGET_HANDOFF_STABILITY_MS || 20000),
 );
+
+// QA fix (2026-12): direct-encoder reconnect grace. Previously only Pull
+// Source HA channels were preserved across a brief on_unpublish. A plain
+// OBS/vMix/hardware encoder that dropped for even one second was finalized
+// immediately: ABR killed, every restream target (YouTube/Facebook) stopped,
+// viewers sent stream:offline, recordings finalized — and the reconnect a
+// few seconds later started a brand-new broadcast (and could auto-fire a new
+// Facebook/YouTube live video). Wowza keeps the stream and its targets alive
+// across short encoder reconnects; this does the same by reusing the
+// existing deferred-finalize path. Set ENCODER_RECONNECT_GRACE_MS=0 to
+// restore the old immediate-finalize behaviour.
+const ENCODER_RECONNECT_GRACE_MS = (() => {
+  const raw = Number(process.env.ENCODER_RECONNECT_GRACE_MS ?? 30000);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  return Math.min(Math.max(raw, 5000), 300000);
+})();
 
 const streamTargetHandoffStops = new Map();
 const streamHandoffStability = new Map();
@@ -14264,7 +14361,11 @@ function clearDeferredStreamTargetStop(streamKey, reason = "source recovered") {
   return true;
 }
 
-function scheduleDeferredStreamTargetStop(streamKey, channelId) {
+function scheduleDeferredStreamTargetStop(
+  streamKey,
+  channelId,
+  { graceMs = STREAM_TARGET_HANDOFF_GRACE_MS, reason = "pull_source_ha" } = {},
+) {
   const existing = streamTargetHandoffStops.get(streamKey);
   if (existing?.timer) clearTimeout(existing.timer);
 
@@ -14350,10 +14451,11 @@ function scheduleDeferredStreamTargetStop(streamKey, channelId) {
       timer,
       channelId,
       startedAt,
+      reason,
     });
   };
 
-  scheduleCheck(STREAM_TARGET_HANDOFF_GRACE_MS);
+  scheduleCheck(graceMs);
 }
 
 // POST /api/srs/on_publish
@@ -14778,6 +14880,29 @@ app.post("/api/srs/on_unpublish", async (req, res) => {
       // If the canonical stream never returns, the deferred HA watcher will
       // call finalizeCanonicalStreamEnd() after the configured maximum window.
       scheduleDeferredStreamTargetStop(streamKey, channel.id);
+      return res.json({ code: 0 });
+    }
+
+    // Direct-encoder reconnect grace (see ENCODER_RECONNECT_GRACE_MS). Only
+    // for a channel that was genuinely live and not intentionally stopped.
+    // If the encoder republishes inside the window, on_publish clears the
+    // pending stop and the broadcast, targets and ABR workers carry on. If
+    // it does not, the deferred check finalizes exactly as before.
+    if (
+      ENCODER_RECONNECT_GRACE_MS > 0 &&
+      channel?.id &&
+      channel?.is_live &&
+      !intentionalStop
+    ) {
+      console.log(
+        `[SRS-RECONNECT] Encoder for ${streamLogId(streamKey)} disconnected; ` +
+          `holding broadcast for ${Math.round(ENCODER_RECONNECT_GRACE_MS / 1000)}s ` +
+          `in case it reconnects.`,
+      );
+      scheduleDeferredStreamTargetStop(streamKey, channel.id, {
+        graceMs: ENCODER_RECONNECT_GRACE_MS,
+        reason: "encoder_reconnect_grace",
+      });
       return res.json({ code: 0 });
     }
 
@@ -20391,14 +20516,49 @@ const fetchInitializedHlsPlaylist = async (
 // #-comment and isn't already absolute (http/https/leading slash) to be
 // rooted at /live/ instead, so segments keep resolving correctly
 // regardless of which path served the manifest.
-const rewriteRelativeSegmentUris = (manifestText, streamKey) =>
+// Per-broadcast session token (channels.live_started_at in ms) for tagging
+// ABR segment/key URLs. Cached briefly: rendition playlists are polled by
+// every viewer every few seconds, so this must not hit Postgres per request.
+const broadcastSessionTokenCache = new Map(); // streamKey -> { token, at }
+const BROADCAST_SESSION_TOKEN_TTL_MS = 2000;
+
+async function getBroadcastSessionToken(streamKey) {
+  const key = String(streamKey || "");
+  if (!key) return 0;
+  const cached = broadcastSessionTokenCache.get(key);
+  if (cached && Date.now() - cached.at < BROADCAST_SESSION_TOKEN_TTL_MS) {
+    return cached.token;
+  }
+  let token = cached?.token || 0;
+  try {
+    const result = await pool.query(
+      `SELECT live_started_at FROM channels WHERE stream_key = $1 LIMIT 1`,
+      [key],
+    );
+    const startedAt = result.rows[0]?.live_started_at;
+    token = startedAt ? new Date(startedAt).getTime() || 0 : 0;
+  } catch (err) {
+    console.warn(
+      `[ABR] Session token lookup failed for ${streamLogId(key)}:`,
+      err.message,
+    );
+  }
+  broadcastSessionTokenCache.set(key, { token, at: Date.now() });
+  if (broadcastSessionTokenCache.size > 5000) {
+    const oldest = broadcastSessionTokenCache.keys().next().value;
+    broadcastSessionTokenCache.delete(oldest);
+  }
+  return token;
+}
+
+const rewriteRelativeSegmentUris = (manifestText, streamKey, sessionToken = 0) =>
   manifestText
     .split("\n")
     .map((line) => {
       const trimmed = line.trim();
 
       if (trimmed.startsWith("#EXT-X-KEY")) {
-        return rewriteHlsKeyLine(line);
+        return rewriteHlsKeyLine(line, sessionToken);
       }
 
       if (!trimmed || trimmed.startsWith("#")) {
@@ -20420,7 +20580,13 @@ const rewriteRelativeSegmentUris = (manifestText, streamKey) =>
         const segPath = `/api/hls/seg/live/${encodeURIComponent(
           streamKey,
         )}/${encodeURIComponent(filename)}`;
-        return `${segPath}${appendBunnyToken(segPath, existingQs)}`;
+        // QA fix (2026-12): same per-broadcast tag as the raw path so a
+        // rendition segment name reused by a later broadcast can never be
+        // served from the CDN/origin cache of an earlier one.
+        const sessionQs = existingQs
+          ? `${existingQs}&_s=${encodeURIComponent(String(sessionToken || 0))}`
+          : `?_s=${encodeURIComponent(String(sessionToken || 0))}`;
+        return `${segPath}${appendBunnyToken(segPath, sessionQs)}`;
       }
 
       // Leave uncommon absolute/non-TS URIs untouched. Current SRS ABR
@@ -20742,10 +20908,15 @@ app.get("/api/abr/:stream/:rendition.m3u8", async (req, res) => {
     const result = await fetchInitializedHlsPlaylist(upstreamUrl);
 
     if (result.ok) {
+      const sessionToken = await getBroadcastSessionToken(stream);
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       res.setHeader("Cache-Control", "no-store");
       return res.send(
-        rewriteRelativeSegmentUris(result.text, `${stream}_${rendition}`),
+        rewriteRelativeSegmentUris(
+          result.text,
+          `${stream}_${rendition}`,
+          sessionToken,
+        ),
       );
     }
   } catch (error) {
@@ -21169,13 +21340,29 @@ function startMediaNodeAgentGenerationMonitor() {
     let srsConsecutiveFailures = 0;
     let lastSrsAutoRestartAt = 0;
     const SRS_AUTO_RESTART_COOLDOWN_MS = 10 * 60 * 1000;
+    // QA fix (2026-12): restarting SRS disconnects EVERY live encoder and
+    // viewer on this node, so a false positive is worse than a slow API.
+    // The old check acted after 2 failures (~60s) of the heavy
+    // /streams?count=1000 call with a 5s timeout, which can be slow on a
+    // busy node. Use the lightweight /versions probe, a longer timeout and a
+    // higher threshold (default 4 checks ≈ 2 min). SRS_WATCHDOG_AUTO_RESTART
+    // =false keeps alerting/logging but never restarts SRS automatically.
+    const SRS_WATCHDOG_FAILURE_THRESHOLD = Math.max(
+      2,
+      Number(process.env.SRS_WATCHDOG_FAILURE_THRESHOLD || 4),
+    );
+    const SRS_WATCHDOG_AUTO_RESTART =
+      String(process.env.SRS_WATCHDOG_AUTO_RESTART || "true")
+        .trim()
+        .toLowerCase() !== "false";
 
     setInterval(async () => {
       let healthy = false;
       try {
-        const res = await fetch(`${SRS_API_URL}/api/v1/streams/?count=1000`, {
-          signal: AbortSignal.timeout(5000),
-        });
+        const res = await fetch(
+          `${String(SRS_API_URL).replace(/\/$/, "")}/api/v1/versions`,
+          { signal: AbortSignal.timeout(10000) },
+        );
         healthy = res.ok;
       } catch {
         healthy = false;
@@ -21191,7 +21378,14 @@ function startMediaNodeAgentGenerationMonitor() {
         `[SRS-WATCHDOG] Health check failed (${srsConsecutiveFailures} consecutive)`,
       );
 
-      if (srsConsecutiveFailures < 2) return; // one blip isn't enough to act on
+      if (srsConsecutiveFailures < SRS_WATCHDOG_FAILURE_THRESHOLD) return; // short blips are not enough to act on
+
+      if (!SRS_WATCHDOG_AUTO_RESTART) {
+        console.error(
+          "[SRS-WATCHDOG] SRS unhealthy; auto-restart disabled (SRS_WATCHDOG_AUTO_RESTART=false) -- manual action required.",
+        );
+        return;
+      }
 
       const sinceLastRestart = Date.now() - lastSrsAutoRestartAt;
       if (sinceLastRestart < SRS_AUTO_RESTART_COOLDOWN_MS) {
