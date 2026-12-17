@@ -359,7 +359,9 @@ const SRS_WEBHOOK_LEGACY_ALLOW_ANY_SOURCE =
     .toLowerCase() === "true";
 
 function isPrivateOrLoopbackAddress(address) {
-  let ip = String(address || "").trim().toLowerCase();
+  let ip = String(address || "")
+    .trim()
+    .toLowerCase();
   if (ip.startsWith("::ffff:")) ip = ip.slice(7);
   if (ip === "::1" || ip === "localhost") return true;
   if (/^(fc|fd)[0-9a-f]{2}:/.test(ip)) return true; // IPv6 ULA (docker v6)
@@ -558,6 +560,12 @@ const BUNNY_RECORDINGS_CDN_URL = process.env.BUNNY_RECORDINGS_CDN_URL || "";
 // zone), so it can't be turned on for a zone that also carries unrelated,
 // unsigned API traffic like login/admin. See bunny-signed-urls.md.
 const HLS_CDN_HOSTNAME = process.env.HLS_CDN_HOSTNAME || "";
+// Per-broadcast session tag added to segment/key/CMAF URLs. Letters only:
+// Bunny's "Query string vary parameters" list accepts letters and digits
+// only, and the zone must vary on THIS parameter (and not on token/expires)
+// so each broadcast gets its own cache entry while viewers still share it.
+// The old name "_s" is still accepted on requests during the switchover.
+const SESSION_QS_PARAM = "nlmsid";
 const BUNNY_HLS_TOKEN_KEY = process.env.BUNNY_HLS_TOKEN_KEY || "";
 // Phase 4.1 — rolling HLS DVR origin window.
 const HLS_DVR_WINDOW_SECONDS = Math.max(
@@ -13342,7 +13350,7 @@ function rewriteHlsKeyLine(line, sessionToken = null) {
   // segment fails to decrypt. Tag keys exactly like segments (_s=...).
   const sessionQs =
     sessionToken !== null && sessionToken !== undefined
-      ? `?_s=${encodeURIComponent(String(sessionToken))}`
+      ? `?${SESSION_QS_PARAM}=${encodeURIComponent(String(sessionToken))}`
       : "";
   const signedKeyUrl = `${keyPath}${appendBunnyToken(keyPath, sessionQs)}`;
 
@@ -13508,7 +13516,7 @@ function setCmafMediaHeaders(res) {
 
 function buildSignedCmafMediaUrl(streamKey, filename, sessionToken) {
   const mediaPath = `/api/cmaf/${encodeURIComponent(streamKey)}/${encodeURIComponent(filename)}`;
-  const sessionQs = `?_s=${encodeURIComponent(String(sessionToken || 0))}`;
+  const sessionQs = `?${SESSION_QS_PARAM}=${encodeURIComponent(String(sessionToken || 0))}`;
   return `${mediaPath}${appendBunnyToken(mediaPath, sessionQs)}`;
 }
 
@@ -13857,8 +13865,8 @@ app.get("/api/hls/:streamKey.m3u8", async (req, res) => {
           // 10s OBS stop/restart is well inside the segment cache's 15s TTL.
           const sessionToken = resolvedLiveStartedAtMs || 0;
           const sessionSuffix = suffix
-            ? `${suffix}&_s=${sessionToken}`
-            : `?_s=${sessionToken}`;
+            ? `${suffix}&${SESSION_QS_PARAM}=${sessionToken}`
+            : `?${SESSION_QS_PARAM}=${sessionToken}`;
 
           const segPath = `/api/hls/seg/${encodeURIComponent(resolvedApp)}/${encodeURIComponent(
             streamKey,
@@ -13949,8 +13957,9 @@ app.get("/api/hls/seg/:app/:streamKey/:segment", async (req, res) => {
   // use it (not the raw filename alone) as the cache key so a filename
   // reused by a NEW broadcast session can never resolve to a PRIOR
   // session's cached bytes.
-  const sessionToken = req.query._s || "0";
+  const sessionToken = req.query[SESSION_QS_PARAM] || req.query._s || "0";
   const upstreamParams = new URLSearchParams(req.query);
+  upstreamParams.delete(SESSION_QS_PARAM);
   upstreamParams.delete("_s");
   const upstreamQs = upstreamParams.toString()
     ? `?${upstreamParams.toString()}`
@@ -20551,7 +20560,11 @@ async function getBroadcastSessionToken(streamKey) {
   return token;
 }
 
-const rewriteRelativeSegmentUris = (manifestText, streamKey, sessionToken = 0) =>
+const rewriteRelativeSegmentUris = (
+  manifestText,
+  streamKey,
+  sessionToken = 0,
+) =>
   manifestText
     .split("\n")
     .map((line) => {
@@ -20584,8 +20597,8 @@ const rewriteRelativeSegmentUris = (manifestText, streamKey, sessionToken = 0) =
         // rendition segment name reused by a later broadcast can never be
         // served from the CDN/origin cache of an earlier one.
         const sessionQs = existingQs
-          ? `${existingQs}&_s=${encodeURIComponent(String(sessionToken || 0))}`
-          : `?_s=${encodeURIComponent(String(sessionToken || 0))}`;
+          ? `${existingQs}&${SESSION_QS_PARAM}=${encodeURIComponent(String(sessionToken || 0))}`
+          : `?${SESSION_QS_PARAM}=${encodeURIComponent(String(sessionToken || 0))}`;
         return `${segPath}${appendBunnyToken(segPath, sessionQs)}`;
       }
 
