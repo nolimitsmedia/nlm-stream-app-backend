@@ -9,7 +9,7 @@
 //   W*  token-less (legacy) SRS webhooks are refused when relayed by the
 //       public reverse proxy, and still accepted from the local SRS.
 //   K*  AES key URLs and ABR rendition segments carry the per-broadcast
-//       session tag (_s=...), so a CDN can never serve a previous
+//       session tag (nlmsid=...), so a CDN can never serve a previous
 //       broadcast's key or segment.
 //   L*  a venue full of viewers behind one public IP is not rate-limited.
 // Exit code 0 = all checks passed. Ports 127.0.0.1:19880 / 15085.
@@ -307,7 +307,7 @@ const hook = (action, stream, headers) =>
   );
   check(
     "K3 raw manifest AES key URI carries a non-zero session tag",
-    /URI="[^"]*[?&]_s=[1-9]\d*/.test(rawKey),
+    /URI="[^"]*[?&]nlmsid=[1-9]\d*/.test(rawKey),
     rawKey.slice(0, 160),
   );
   const abr = await req("GET", `/api/abr/${K}/720p.m3u8`);
@@ -322,16 +322,16 @@ const hook = (action, stream, headers) =>
   );
   check(
     "K5 every ABR segment URL carries a non-zero session tag",
-    abrSegs.length === 2 && abrSegs.every((l) => /[?&]_s=[1-9]\d*/.test(l)),
+    abrSegs.length === 2 && abrSegs.every((l) => /[?&]nlmsid=[1-9]\d*/.test(l)),
     abrSegs[0] || "",
   );
   check(
     "K6 ABR AES key URI carries a non-zero session tag",
-    /URI="[^"]*[?&]_s=[1-9]\d*/.test(abrKey),
+    /URI="[^"]*[?&]nlmsid=[1-9]\d*/.test(abrKey),
     abrKey.slice(0, 160),
   );
-  const rawTag = (rawKey.match(/_s=(\d+)/) || [])[1];
-  const abrTag = (abrSegs[0]?.match(/_s=(\d+)/) || [])[1];
+  const rawTag = (rawKey.match(/nlmsid=(\d+)/) || [])[1];
+  const abrTag = (abrSegs[0]?.match(/nlmsid=(\d+)/) || [])[1];
   check(
     "K7 raw and ABR paths use the same broadcast tag",
     rawTag && rawTag === abrTag,
