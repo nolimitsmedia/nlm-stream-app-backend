@@ -1001,6 +1001,8 @@ function logStreamTargetExit(job, code, signal, spawnError, stderr) {
       `[MediaNodeAgent][STREAM-TARGET] target=${job.target_id ?? "?"} ` +
       `channel=${job.channel_id ?? "?"} status=${job.status} ` +
       `exit_code=${code ?? "null"} signal=${signal || "none"} ` +
+      `ran_ms=${job.started_at ? Math.max(0, Date.now() - Date.parse(job.started_at)) : "?"} ` +
+      `stop_requested=${job.stop_requested_at ? "yes" : "no"} ` +
       `output_bytes=${Math.max(0, Number(job.output_bytes || 0))} ` +
       `output_frames=${Math.max(0, Number(job.output_frames || 0))} ` +
       `delivery_verified=${job.delivery_verified === true}`;
@@ -2049,6 +2051,11 @@ function requestPersistentStreamTargetStop(job) {
   }
 
   job.status = "stopping";
+  job.stop_requested_at = new Date().toISOString();
+  console.log(
+    `[MediaNodeAgent][STREAM-TARGET] stop requested target=${job.target_id ?? "?"} channel=${job.channel_id ?? "?"} ` +
+      `ran_ms=${job.started_at ? Math.max(0, Date.now() - Date.parse(job.started_at)) : "?"}`,
+  );
   const child = job.child;
   child.kill("SIGTERM");
   if (job.stop_timer) clearTimeout(job.stop_timer);
