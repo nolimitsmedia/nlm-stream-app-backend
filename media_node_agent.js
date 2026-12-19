@@ -976,6 +976,41 @@ function finishPersistentStreamTarget(
       `Persistent Stream Target worker exited code=${code} signal=${signal || "none"}`;
   }
   job.finished_at = new Date().toISOString();
+  logStreamTargetExit(job, code, signal, spawnError, stderr);
+}
+
+// QA 2026-12: FFmpeg diagnostics for Stream Target workers were kept only in
+// memory (and purged after JOB_RETENTION_MS), so a failed push left no trace in
+// the PM2 logs. Log every worker exit with its counters and the last part of
+// FFmpeg's stderr, passed through sanitizeJobError so source/destination URLs
+// and stream keys are redacted.
+function logStreamTargetExit(job, code, signal, spawnError, stderr) {
+  try {
+    const tail = sanitizeJobError(
+      job,
+      String(spawnError?.message || stderr || "")
+        .trim()
+        .slice(-800),
+    );
+    const safeTail = tail
+      ? String(tail)
+          .replace(/https?:\/\/[^\s'"]+/gi, "[source-url-redacted]")
+          .replace(/\/live\/[A-Za-z0-9_-]{6,}/g, "/live/[key-redacted]")
+      : "";
+    const line =
+      `[MediaNodeAgent][STREAM-TARGET] target=${job.target_id ?? "?"} ` +
+      `channel=${job.channel_id ?? "?"} status=${job.status} ` +
+      `exit_code=${code ?? "null"} signal=${signal || "none"} ` +
+      `output_bytes=${Math.max(0, Number(job.output_bytes || 0))} ` +
+      `output_frames=${Math.max(0, Number(job.output_frames || 0))} ` +
+      `delivery_verified=${job.delivery_verified === true}`;
+    const log = job.status === "failed" || !job.delivery_verified
+      ? console.warn
+      : console.log;
+    log(safeTail ? `${line}\n  ffmpeg: ${safeTail.replace(/\s*\n\s*/g, " | ")}` : line);
+  } catch (err) {
+    console.warn("[MediaNodeAgent][STREAM-TARGET] exit log failed:", err.message);
+  }
 }
 
 function attachPersistentStreamTargetProcess(job, child) {
