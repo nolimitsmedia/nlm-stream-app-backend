@@ -187,7 +187,7 @@ module.exports = function registerFacebookPageRoutes(app, pool, mw) {
         }),
       );
     } catch (error) {
-      if (facebookGraph.isReconnectError(error))
+      if (facebookGraph.isTokenInvalidError(error))
         await markReconnect(account.id, error);
       return { id: liveVideoId, status: "UNKNOWN", error: error.message };
     }
@@ -244,9 +244,13 @@ module.exports = function registerFacebookPageRoutes(app, pool, mw) {
               );
               page = { ...page, ...profile, name: profile.name || page.name };
             } catch (error) {
-              if (facebookGraph.isReconnectError(error)) {
+              if (facebookGraph.isTokenInvalidError(error)) {
                 await markReconnect(account.id, error);
                 page.connectionStatus = "reconnect_required";
+              } else if (facebookGraph.isPermissionError(error)) {
+                // Display-only read refused (permission not granted yet).
+                // Keep the login; show the Page without the extra details.
+                page.profileUnavailable = true;
               }
             }
           }
@@ -344,9 +348,20 @@ module.exports = function registerFacebookPageRoutes(app, pool, mw) {
             loader,
           );
         } catch (error) {
-          if (facebookGraph.isReconnectError(error)) {
+          if (facebookGraph.isTokenInvalidError(error)) {
             await markReconnect(account.id, error);
             return reconnectResponse(res);
+          }
+          if (facebookGraph.isPermissionError(error)) {
+            // Reading this tab needs a permission Facebook has not granted
+            // (e.g. pages_read_engagement before App Review approval). This
+            // must not disconnect the Page: going live does not depend on it.
+            return res.status(403).json({
+              ok: false,
+              code: "facebook_permission_missing",
+              message:
+                "Facebook has not granted NLM permission to read this yet. Going live is not affected.",
+            });
           }
           throw error;
         }

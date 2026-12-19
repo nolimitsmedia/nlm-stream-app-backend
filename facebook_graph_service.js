@@ -113,6 +113,21 @@ function isReconnectError(error) {
   return code === 190 || code === 102 || code === 10 || code === 200;
 }
 
+// QA 2026-12: only an invalid/expired token (190) or a dead session (102)
+// means the stored login is unusable. Codes 10 and 200 are PERMISSION errors
+// for one specific call (for example a Page read that needs a permission still
+// in App Review). Treating those as "token expired" marked healthy logins as
+// reconnect_required and blocked every Facebook live on that Page.
+function isTokenInvalidError(error) {
+  const code = Number(error?.code || error?.graphError?.code);
+  return code === 190 || code === 102;
+}
+
+function isPermissionError(error) {
+  const code = Number(error?.code || error?.graphError?.code);
+  return code === 10 || code === 200 || (code >= 200 && code <= 299);
+}
+
 // Step 2: exchange the ?code= from the callback for a short-lived user token.
 async function exchangeCodeForUserToken(code) {
   const params = new URLSearchParams({
@@ -498,5 +513,7 @@ module.exports = {
   debugToken,
   testCreateLiveVideo,
   isReconnectError,
+  isTokenInvalidError,
+  isPermissionError,
   absoluteFacebookUrl,
 };
