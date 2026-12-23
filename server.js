@@ -359,9 +359,7 @@ const SRS_WEBHOOK_LEGACY_ALLOW_ANY_SOURCE =
     .toLowerCase() === "true";
 
 function isPrivateOrLoopbackAddress(address) {
-  let ip = String(address || "")
-    .trim()
-    .toLowerCase();
+  let ip = String(address || "").trim().toLowerCase();
   if (ip.startsWith("::ffff:")) ip = ip.slice(7);
   if (ip === "::1" || ip === "localhost") return true;
   if (/^(fc|fd)[0-9a-f]{2}:/.test(ip)) return true; // IPv6 ULA (docker v6)
@@ -19696,7 +19694,96 @@ app.delete(
 | same stream_key.
 */
 
-const fileBroadcastProcesses = new Map(); // channelId -> { proc, recordingId, startedAt }
+const fileBroadcastProcesses = new Map(); // channelId -> { proc, recordingId, startedAt, preparing, tempFile }
+
+// Archived recordings are uploaded to Bunny Storage and their local copy is
+// deleted (see archiveRecordingRow), so a file broadcast of an archived
+// recording first fetches it back into this scratch folder. Each copy is
+// removed when its broadcast ends; anything left over from a previous
+// process (crash or restart) is cleared at boot, since no file broadcast
+// survives a restart.
+const FILE_BROADCAST_TMP_DIR = path.join(os.tmpdir(), "nlm-file-broadcast");
+try {
+  fs.rmSync(FILE_BROADCAST_TMP_DIR, { recursive: true, force: true });
+} catch (_) {}
+
+const removeFileBroadcastTemp = (tempFile) => {
+  if (!tempFile) return;
+  fs.promises.unlink(tempFile).catch(() => {});
+};
+
+// Returns { path, tempFile } for a playable copy of the recording, or null
+// when neither a local file nor an archived copy exists.
+const resolveFileBroadcastSource = async (recording, organization) => {
+  const localFile = recording.mp4_filepath || recording.filepath;
+  if (localFile && fs.existsSync(localFile)) {
+    return { path: localFile, tempFile: null };
+  }
+
+  if (recording.archive_status !== "archived" || !recording.bunny_storage_path) {
+    return null;
+  }
+
+  // Same zone the archiver uploaded to: the recording's own organization.
+  let orgRow = organization || {};
+  try {
+    const orgResult = await pool.query(
+      `SELECT bunny_storage_zone_name, bunny_storage_zone_hostname,
+              bunny_storage_zone_password, bunny_recordings_cdn_url
+       FROM organizations WHERE id = $1`,
+      [recording.organization_id],
+    );
+    if (orgResult.rows[0]) orgRow = orgResult.rows[0];
+  } catch (_) {}
+  const { zoneCreds } = getOrgBunnyZoneCreds(orgRow);
+  const hostname = zoneCreds.hostname || BUNNY_STORAGE_HOSTNAME;
+  const zoneName = zoneCreds.zoneName || BUNNY_STORAGE_ZONE;
+  const apiKey = zoneCreds.apiKey || BUNNY_STORAGE_API_KEY;
+  if (!hostname || !zoneName || !apiKey) {
+    const err = new Error("Archived recording storage is unavailable");
+    err.statusCode = 503;
+    throw err;
+  }
+
+  const remotePath = String(recording.bunny_storage_path)
+    .split("/")
+    .map((part) => encodeURIComponent(part))
+    .join("/");
+  const response = await fetch(`https://${hostname}/${zoneName}/${remotePath}`, {
+    method: "GET",
+    headers: { AccessKey: apiKey },
+  });
+  if (!response.ok || !response.body) {
+    const err = new Error(
+      response.status === 404
+        ? "Archived recording file not found in storage"
+        : `Failed to fetch archived recording (${response.status})`,
+    );
+    err.statusCode = response.status === 404 ? 404 : 502;
+    throw err;
+  }
+
+  fs.mkdirSync(FILE_BROADCAST_TMP_DIR, { recursive: true });
+  const ext =
+    path.extname(recording.bunny_storage_path || "") ||
+    path.extname(localFile || "") ||
+    ".mp4";
+  const tempFile = path.join(
+    FILE_BROADCAST_TMP_DIR,
+    `rec-${recording.id}-${Date.now()}${ext}`,
+  );
+
+  const { Readable } = require("stream");
+  const { pipeline } = require("stream/promises");
+  try {
+    await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(tempFile));
+  } catch (err) {
+    removeFileBroadcastTemp(tempFile);
+    throw err;
+  }
+
+  return { path: tempFile, tempFile };
+};
 
 app.get(
   "/api/channels/:channelId/file-broadcast/status",
@@ -19719,6 +19806,7 @@ app.get(
       res.json({
         ok: true,
         running: Boolean(running),
+        preparing: Boolean(running?.preparing),
         recordingId: running?.recordingId || null,
         startedAt: running?.startedAt || null,
       });
@@ -19783,13 +19871,52 @@ app.post(
           .json({ ok: false, message: "Recording not found" });
       }
 
-      const sourceFile = recording.mp4_filepath || recording.filepath;
-      if (!sourceFile || !fs.existsSync(sourceFile)) {
+      // Hold the channel while an archived copy is fetched, so a second
+      // click cannot start a duplicate and Stop can cancel the fetch.
+      const entry = {
+        proc: null,
+        recordingId,
+        startedAt: new Date().toISOString(),
+        preparing: true,
+        cancelled: false,
+        tempFile: null,
+      };
+      fileBroadcastProcesses.set(channel.id, entry);
+
+      let source;
+      try {
+        source = await resolveFileBroadcastSource(recording, req.organization);
+      } catch (fetchError) {
+        if (fileBroadcastProcesses.get(channel.id) === entry) {
+          fileBroadcastProcesses.delete(channel.id);
+        }
+        console.error(
+          `[FILE-BROADCAST ${channel.stream_key}] archived fetch failed:`,
+          fetchError.message,
+        );
+        return res.status(fetchError.statusCode || 502).json({
+          ok: false,
+          message: fetchError.message || "Failed to fetch archived recording",
+        });
+      }
+
+      if (!source) {
+        if (fileBroadcastProcesses.get(channel.id) === entry) {
+          fileBroadcastProcesses.delete(channel.id);
+        }
         return res.status(404).json({
           ok: false,
           message: "Recording file is missing from disk.",
         });
       }
+
+      if (entry.cancelled || fileBroadcastProcesses.get(channel.id) !== entry) {
+        removeFileBroadcastTemp(source.tempFile);
+        return res.json({ ok: true, message: "File broadcast cancelled" });
+      }
+
+      const sourceFile = source.path;
+      entry.tempFile = source.tempFile;
 
       const loop = req.body.loop === true;
       const destinationUrl = `rtmp://127.0.0.1/live/${channel.stream_key}`;
@@ -19812,6 +19939,19 @@ app.post(
       ];
 
       const proc = spawn("ffmpeg", args);
+      entry.proc = proc;
+      entry.preparing = false;
+
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        removeFileBroadcastTemp(entry.tempFile);
+        // Only clear our own entry: a newer broadcast may already own it.
+        if (fileBroadcastProcesses.get(channel.id) === entry) {
+          fileBroadcastProcesses.delete(channel.id);
+        }
+      };
 
       proc.stderr.on("data", (data) => {
         console.log(
@@ -19820,17 +19960,19 @@ app.post(
         );
       });
 
+      proc.on("error", (spawnError) => {
+        console.error(
+          `[FILE-BROADCAST ${channel.stream_key}] ffmpeg failed to start:`,
+          spawnError.message,
+        );
+        finish();
+      });
+
       proc.on("exit", (code) => {
         console.log(
           `[FILE-BROADCAST ${channel.stream_key}] exited with code ${code}`,
         );
-        fileBroadcastProcesses.delete(channel.id);
-      });
-
-      fileBroadcastProcesses.set(channel.id, {
-        proc,
-        recordingId,
-        startedAt: new Date().toISOString(),
+        finish();
       });
 
       res.json({ ok: true, message: "File broadcast started" });
@@ -19863,7 +20005,12 @@ app.post(
 
       const running = fileBroadcastProcesses.get(channel.id);
       if (running) {
-        running.proc.kill("SIGTERM");
+        if (running.proc) {
+          running.proc.kill("SIGTERM");
+        } else {
+          running.cancelled = true; // still fetching from Bunny
+        }
+        removeFileBroadcastTemp(running.tempFile);
         fileBroadcastProcesses.delete(channel.id);
       }
 
@@ -20560,11 +20707,7 @@ async function getBroadcastSessionToken(streamKey) {
   return token;
 }
 
-const rewriteRelativeSegmentUris = (
-  manifestText,
-  streamKey,
-  sessionToken = 0,
-) =>
+const rewriteRelativeSegmentUris = (manifestText, streamKey, sessionToken = 0) =>
   manifestText
     .split("\n")
     .map((line) => {
