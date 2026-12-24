@@ -12785,12 +12785,13 @@ const archiveRecordingRow = async (recording) => {
 
     await uploadFileToBunnyStorage(fileToArchive, remotePath, zoneCreds);
 
-    // Delete local files now that upload succeeded
-    const filesToRemove = [
-      recording.filepath,
-      recording.mp4_filepath,
-      recording.thumbnail_filepath,
-    ].filter(Boolean);
+    // Delete local media now that upload succeeded. The thumbnail (a few
+    // KB) stays: the Recordings list and replay pages load it from local
+    // disk, and only the media itself lives in Bunny. Deleting a recording
+    // still removes its thumbnail (see the recording delete routes).
+    const filesToRemove = [recording.filepath, recording.mp4_filepath].filter(
+      Boolean,
+    );
 
     for (const filePath of filesToRemove) {
       if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
@@ -18140,6 +18141,199 @@ const generateRecordingThumbnail = async (inputPath, thumbnailPath) => {
   return { skipped: false, thumbnailPath };
 };
 
+// Thumbnails of archived recordings (Dec 2026 fix). Before this fix the
+// archiver deleted the local .jpg with the media, leaving the row pointing
+// at a missing file (a broken image in Recordings). Missing thumbnails of
+// archived recordings are now rebuilt on first request from the copy in
+// Bunny, written back to the usual local path and saved on the row.
+const THUMBNAIL_RESTORE_RETRY_MS = 15 * 60 * 1000;
+const THUMBNAIL_RESTORE_TIMEOUT_MS = 30000;
+const THUMBNAIL_RESTORE_MAX_CONCURRENT = 2;
+const thumbnailRestoreInFlight = new Map(); // "stream/file" -> Promise
+const thumbnailRestoreFailedAt = new Map(); // "stream/file" -> ms
+let thumbnailRestoreActive = 0;
+const thumbnailRestoreQueue = [];
+
+const thumbnailRestoreKey = (stream, file) => `${stream}/${file}`;
+
+const thumbnailRestoreRecentlyFailed = (stream, file) => {
+  const at = thumbnailRestoreFailedAt.get(thumbnailRestoreKey(stream, file));
+  return Boolean(at && Date.now() - at < THUMBNAIL_RESTORE_RETRY_MS);
+};
+
+const withThumbnailRestoreSlot = async (fn) => {
+  if (thumbnailRestoreActive >= THUMBNAIL_RESTORE_MAX_CONCURRENT) {
+    await new Promise((resolve) => thumbnailRestoreQueue.push(resolve));
+  }
+  thumbnailRestoreActive += 1;
+  try {
+    return await fn();
+  } finally {
+    thumbnailRestoreActive -= 1;
+    const next = thumbnailRestoreQueue.shift();
+    if (next) next();
+  }
+};
+
+const grabThumbnailFrame = (inputUrl, outputPath, seekSeconds, headers) =>
+  new Promise((resolve) => {
+    const args = ["-y", "-loglevel", "error"];
+    if (headers) args.push("-headers", headers);
+    args.push(
+      "-ss",
+      String(seekSeconds),
+      "-i",
+      inputUrl,
+      "-frames:v",
+      "1",
+      "-q:v",
+      "2",
+      // Explicit format: the temp name ends in .part, which ffmpeg cannot
+      // map to an image muxer on its own.
+      "-f",
+      "mjpeg",
+      outputPath,
+    );
+    let proc;
+    try {
+      proc = spawn("ffmpeg", args);
+    } catch (_) {
+      return resolve(false);
+    }
+    const timer = setTimeout(
+      () => proc.kill("SIGKILL"),
+      THUMBNAIL_RESTORE_TIMEOUT_MS,
+    );
+    proc.on("error", () => {
+      clearTimeout(timer);
+      resolve(false);
+    });
+    proc.on("exit", (code) => {
+      clearTimeout(timer);
+      let ok = false;
+      try {
+        ok = code === 0 && fs.statSync(outputPath).size > 0;
+      } catch (_) {}
+      resolve(ok);
+    });
+  });
+
+const restoreArchivedThumbnail = async (stream, file) => {
+  const targetPath = getRecordingAbsolutePath(stream, file);
+  if (!targetPath || path.extname(file).toLowerCase() !== ".jpg") return null;
+
+  const baseName = getRecordingBaseName(file);
+  const result = await pool.query(
+    `SELECT id, organization_id, filename, mp4_filename, archive_status,
+            bunny_storage_path, bunny_cdn_url
+     FROM recordings
+     WHERE stream_key = $1
+       AND archive_status = 'archived'
+       AND bunny_storage_path IS NOT NULL
+       AND (
+         thumbnail_filename = $2
+         OR regexp_replace(COALESCE(mp4_filename, ''), '\\.[^.]+$', '') = $3
+         OR regexp_replace(COALESCE(filename, ''), '\\.[^.]+$', '') = $3
+       )
+     ORDER BY id DESC
+     LIMIT 1`,
+    [stream, file, baseName],
+  );
+  const recording = result.rows[0];
+  if (!recording) return null;
+
+  const orgResult = await pool.query(
+    `SELECT bunny_storage_zone_name, bunny_storage_zone_hostname,
+            bunny_storage_zone_password, bunny_recordings_cdn_url
+     FROM organizations WHERE id = $1`,
+    [recording.organization_id],
+  );
+  const { zoneCreds } = getOrgBunnyZoneCreds(orgResult.rows[0] || {});
+  const hostname = zoneCreds.hostname || BUNNY_STORAGE_HOSTNAME;
+  const zoneName = zoneCreds.zoneName || BUNNY_STORAGE_ZONE;
+  const apiKey = zoneCreds.apiKey || BUNNY_STORAGE_API_KEY;
+  const encodedPath = String(recording.bunny_storage_path)
+    .split("/")
+    .map((part) => encodeURIComponent(part))
+    .join("/");
+
+  // Sources in order: the recording's CDN URL (supports range requests,
+  // so ffmpeg can seek without reading the whole file), then the storage
+  // API with the zone key. Each is tried at 5s in, then at 0s for clips
+  // shorter than that.
+  const sources = [];
+  if (recording.bunny_cdn_url) {
+    let cdnUrl = recording.bunny_cdn_url;
+    try {
+      cdnUrl = encodeURI(decodeURI(cdnUrl)); // spaces in "manual recording/"
+    } catch (_) {}
+    sources.push({ url: cdnUrl });
+  }
+  if (hostname && zoneName && apiKey) {
+    sources.push({
+      url: `https://${hostname}/${zoneName}/${encodedPath}`,
+      headers: `AccessKey: ${apiKey}\r\n`,
+    });
+  }
+  if (!sources.length) return null;
+
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tempPath = `${targetPath}.part`;
+
+  return withThumbnailRestoreSlot(async () => {
+    for (const source of sources) {
+      for (const seek of [5, 0]) {
+        if (await grabThumbnailFrame(source.url, tempPath, seek, source.headers)) {
+          fs.renameSync(tempPath, targetPath);
+          await pool
+            .query(
+              `UPDATE recordings
+               SET thumbnail_filename = $2,
+                   thumbnail_filepath = $3,
+                   thumbnail_generated_at = COALESCE(thumbnail_generated_at, NOW())
+               WHERE id = $1`,
+              [recording.id, file, targetPath],
+            )
+            .catch(() => {});
+          console.log(
+            `[THUMBNAIL] Restored thumbnail for archived recording #${recording.id}`,
+          );
+          return targetPath;
+        }
+      }
+    }
+    fs.promises.unlink(tempPath).catch(() => {});
+    return null;
+  });
+};
+
+// Returns a local path to the thumbnail, rebuilding it from Bunny when the
+// recording is archived and the local copy is missing. Null when there is
+// nothing to show.
+const ensureRecordingThumbnail = async (stream, file) => {
+  const filePath = getRecordingAbsolutePath(stream, file);
+  if (!filePath) return null;
+  if (fs.existsSync(filePath)) return filePath;
+  if (thumbnailRestoreRecentlyFailed(stream, file)) return null;
+
+  const key = thumbnailRestoreKey(stream, file);
+  if (!thumbnailRestoreInFlight.has(key)) {
+    const job = restoreArchivedThumbnail(stream, file)
+      .catch((err) => {
+        console.error("[THUMBNAIL] Restore failed:", err.message);
+        return null;
+      })
+      .then((restored) => {
+        if (restored) thumbnailRestoreFailedAt.delete(key);
+        else thumbnailRestoreFailedAt.set(key, Date.now());
+        return restored;
+      })
+      .finally(() => thumbnailRestoreInFlight.delete(key));
+    thumbnailRestoreInFlight.set(key, job);
+  }
+  return thumbnailRestoreInFlight.get(key);
+};
+
 // "Record all incoming streams" toggle (Wowza-parity, 2026-08-10) —
 // layered ON TOP OF the existing plan-level recording_enabled gate, not a
 // replacement for it. The plan sets the ceiling (does this org's
@@ -18238,7 +18432,23 @@ const mapRecordingRowToDto = (row, channelName = null) => {
   const file = row.filename;
   const mp4File =
     row.mp4_filename || (row.file_type === "mp4" ? row.filename : null);
-  const thumbnailFile = row.thumbnail_filename || null;
+  const isArchived =
+    row.archive_status === "archived" && Boolean(row.bunny_storage_path);
+  // Archived recordings without a thumbnail get the derived name; the
+  // thumbnail routes rebuild it from Bunny on first request.
+  const thumbnailCandidate =
+    row.thumbnail_filename ||
+    (isArchived ? getDerivedRecordingFileNames(mp4File || file).thumbnailFile : null);
+  const thumbnailLocalPath = thumbnailCandidate
+    ? getRecordingAbsolutePath(streamKey, thumbnailCandidate)
+    : null;
+  const thumbnailFile =
+    thumbnailCandidate &&
+    ((thumbnailLocalPath && fs.existsSync(thumbnailLocalPath)) ||
+      (isArchived &&
+        !thumbnailRestoreRecentlyFailed(streamKey, thumbnailCandidate)))
+      ? thumbnailCandidate
+      : null;
   const playable = Boolean(mp4File);
 
   return {
@@ -19280,9 +19490,9 @@ app.get("/api/public/recordings/thumbnail", async (req, res) => {
       return res.status(403).send("This link has expired or is invalid");
     }
 
-    const filePath = getRecordingAbsolutePath(stream, file);
+    const filePath = await ensureRecordingThumbnail(stream, file);
 
-    if (!filePath || !fs.existsSync(filePath)) {
+    if (!filePath) {
       return res.status(404).send("Thumbnail not found");
     }
 
@@ -19350,9 +19560,9 @@ app.get(
         });
       }
 
-      const filePath = getRecordingAbsolutePath(stream, file);
+      const filePath = await ensureRecordingThumbnail(stream, file);
 
-      if (!filePath || !fs.existsSync(filePath)) {
+      if (!filePath) {
         return res.status(404).json({
           ok: false,
           message: "Thumbnail not found",
